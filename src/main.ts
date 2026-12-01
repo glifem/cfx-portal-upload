@@ -1,10 +1,15 @@
 import * as core from '@actions/core'
 import puppeteer, { Browser, Page } from 'puppeteer'
-import FormData from 'form-data'
 import axios from 'axios'
-import { createReadStream, statSync, createWriteStream } from 'fs'
+import { statSync, createWriteStream } from 'fs'
+import { open } from 'fs/promises'
 import { basename, extname } from 'path'
-import { ReUploadResponse, SSOResponseBody } from './types'
+import {
+  BeginUploadResponse,
+  ReUploadResponse,
+  SSOResponseBody,
+  UploadedPart
+} from './types'
 import {
   deleteIfExists,
   resolveAssetId,
@@ -388,7 +393,6 @@ async function startReupload(
   const stats = statSync(uploadPath)
   const totalSize = stats.size
   const originalFileName = basename(uploadPath)
-  const chunkCount = Math.ceil(totalSize / chunkSize)
 
   const versions = await getAssetVersions(assetId, cookies)
   core.info(
@@ -399,18 +403,15 @@ async function startReupload(
 
   core.debug(`Total size: ${totalSize}`)
   core.debug(`Original file name: ${originalFileName}`)
-  core.debug(`Chunk size: ${chunkSize}`)
-  core.debug(`Chunk count: ${chunkCount}`)
+  // `chunkSize` n'est plus utilisé : le portail découpe lui-même le fichier en parts.
+  core.debug(`Chunk size (ignored): ${chunkSize}`)
 
   const postReupload = async (): Promise<{ data: ReUploadResponse }> =>
     axios.post<ReUploadResponse>(
       getUrl('REUPLOAD', assetId),
       {
-        chunk_count: chunkCount,
-        chunk_size: chunkSize,
         name: basename(originalFileName, extname(originalFileName)),
         original_file_name: originalFileName,
-        total_size: totalSize,
         release_candidate: releaseCandidate,
         version,
         changelog
@@ -490,38 +491,58 @@ async function uploadFile(
   )
   versionToCleanup = { assetId, versionId, cookies }
 
-  let chunkIndex = 0
+  const totalSize = statSync(uploadPath).size
 
-  const stats = statSync(uploadPath)
-  const totalSize = stats.size
-  const chunkCount = Math.ceil(totalSize / chunkSize)
-
-  const stream = createReadStream(uploadPath, { highWaterMark: chunkSize })
-
-  for await (const chunk of stream) {
-    const form = new FormData()
-    form.append('chunk_id', chunkIndex)
-    form.append('chunk', chunk, {
-      filename: 'blob',
-      contentType: 'application/octet-stream'
-    })
-
-    await axios.post(getUrl('UPLOAD_CHUNK', assetId, versionId), form, {
+  // Le portail rend une URL signée par part, avec la plage d'octets à y envoyer.
+  const begin = await axios.post<BeginUploadResponse>(
+    getUrl('BEGIN_UPLOAD', assetId, versionId),
+    { size: totalSize },
+    {
       headers: {
         ...getBrowserHeaders(),
-        ...form.getHeaders(),
+        'Content-Type': 'application/json',
         Cookie: cookies
-      },
-      maxBodyLength: Infinity,
-      maxContentLength: Infinity
-    })
+      }
+    }
+  )
 
-    core.info(`Uploaded chunk ${chunkIndex + 1}/${chunkCount}`)
-
-    chunkIndex++
+  const parts = begin.data.parts ?? []
+  if (parts.length === 0) {
+    core.debug(JSON.stringify(begin.data))
+    throw new Error(
+      'Upload start returned no parts. See debug logs for more information.'
+    )
   }
 
-  await completeUpload(assetId, versionId, cookies)
+  const uploadedParts: UploadedPart[] = []
+  const file = await open(uploadPath, 'r')
+
+  try {
+    for (const [index, part] of parts.entries()) {
+      // Plage [début, fin[ comme Blob.slice côté portail.
+      const length = part.byte_range_end - part.byte_range_start
+      const buffer = Buffer.alloc(length)
+      await file.read(buffer, 0, length, part.byte_range_start)
+
+      // URL signée de stockage : ni cookie ni en-têtes du portail, et pas de Content-Type
+      // (le navigateur n'en envoie pas pour une tranche de fichier).
+      const response = await fetch(part.url, { method: 'PUT', body: buffer })
+      const etag = response.headers.get('etag')
+
+      if (!response.ok || !etag) {
+        throw new Error(
+          `Upload of part ${part.part_number} failed: HTTP ${response.status}${etag ? '' : ', no ETag'}`
+        )
+      }
+
+      uploadedParts.push({ part_number: part.part_number, etag })
+      core.info(`Uploaded part ${index + 1}/${parts.length}`)
+    }
+  } finally {
+    await file.close()
+  }
+
+  await completeUpload(assetId, versionId, cookies, uploadedParts)
   return versionId
 }
 
@@ -640,14 +661,16 @@ async function deleteStaleVersions(
 async function completeUpload(
   assetId: string,
   versionId: string,
-  cookies: string
+  cookies: string,
+  uploadedParts: UploadedPart[]
 ): Promise<void> {
   await axios.post(
-    getUrl('COMPLETE_UPLOAD', assetId, versionId),
-    {},
+    getUrl('FINALIZE_UPLOAD', assetId, versionId),
+    { uploaded_parts: uploadedParts },
     {
       headers: {
         ...getBrowserHeaders(),
+        'Content-Type': 'application/json',
         Cookie: cookies
       }
     }

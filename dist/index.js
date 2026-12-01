@@ -296122,9 +296122,9 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.run = run;
 const core = __importStar(__nccwpck_require__(37484));
 const puppeteer_1 = __importDefault(__nccwpck_require__(57699));
-const form_data_1 = __importDefault(__nccwpck_require__(96454));
 const axios_1 = __importDefault(__nccwpck_require__(87269));
 const fs_1 = __nccwpck_require__(79896);
+const promises_1 = __nccwpck_require__(91943);
 const path_1 = __nccwpck_require__(16928);
 const utils_1 = __nccwpck_require__(71798);
 const stream_1 = __nccwpck_require__(2203);
@@ -296374,20 +296374,16 @@ async function startReupload(uploadPath, assetId, chunkSize, cookies, version, c
     const stats = (0, fs_1.statSync)(uploadPath);
     const totalSize = stats.size;
     const originalFileName = (0, path_1.basename)(uploadPath);
-    const chunkCount = Math.ceil(totalSize / chunkSize);
     const versions = await getAssetVersions(assetId, cookies);
     core.info(`Asset ${assetId} has ${versions.length} version(s): ${formatVersions(versions)}`);
     core.info('Starting upload ...');
     core.debug(`Total size: ${totalSize}`);
     core.debug(`Original file name: ${originalFileName}`);
-    core.debug(`Chunk size: ${chunkSize}`);
-    core.debug(`Chunk count: ${chunkCount}`);
+    // `chunkSize` n'est plus utilisé : le portail découpe lui-même le fichier en parts.
+    core.debug(`Chunk size (ignored): ${chunkSize}`);
     const postReupload = async () => axios_1.default.post((0, utils_1.getUrl)('REUPLOAD', assetId), {
-        chunk_count: chunkCount,
-        chunk_size: chunkSize,
         name: (0, path_1.basename)(originalFileName, (0, path_1.extname)(originalFileName)),
         original_file_name: originalFileName,
-        total_size: totalSize,
         release_candidate: releaseCandidate,
         version,
         changelog
@@ -296438,31 +296434,43 @@ async function startReupload(uploadPath, assetId, chunkSize, cookies, version, c
 async function uploadFile(uploadPath, assetId, chunkSize, cookies, version, changelog, releaseCandidate) {
     const versionId = await startReupload(uploadPath, assetId, chunkSize, cookies, version, changelog, releaseCandidate);
     versionToCleanup = { assetId, versionId, cookies };
-    let chunkIndex = 0;
-    const stats = (0, fs_1.statSync)(uploadPath);
-    const totalSize = stats.size;
-    const chunkCount = Math.ceil(totalSize / chunkSize);
-    const stream = (0, fs_1.createReadStream)(uploadPath, { highWaterMark: chunkSize });
-    for await (const chunk of stream) {
-        const form = new form_data_1.default();
-        form.append('chunk_id', chunkIndex);
-        form.append('chunk', chunk, {
-            filename: 'blob',
-            contentType: 'application/octet-stream'
-        });
-        await axios_1.default.post((0, utils_1.getUrl)('UPLOAD_CHUNK', assetId, versionId), form, {
-            headers: {
-                ...(0, utils_1.getBrowserHeaders)(),
-                ...form.getHeaders(),
-                Cookie: cookies
-            },
-            maxBodyLength: Infinity,
-            maxContentLength: Infinity
-        });
-        core.info(`Uploaded chunk ${chunkIndex + 1}/${chunkCount}`);
-        chunkIndex++;
+    const totalSize = (0, fs_1.statSync)(uploadPath).size;
+    // Le portail rend une URL signée par part, avec la plage d'octets à y envoyer.
+    const begin = await axios_1.default.post((0, utils_1.getUrl)('BEGIN_UPLOAD', assetId, versionId), { size: totalSize }, {
+        headers: {
+            ...(0, utils_1.getBrowserHeaders)(),
+            'Content-Type': 'application/json',
+            Cookie: cookies
+        }
+    });
+    const parts = begin.data.parts ?? [];
+    if (parts.length === 0) {
+        core.debug(JSON.stringify(begin.data));
+        throw new Error('Upload start returned no parts. See debug logs for more information.');
     }
-    await completeUpload(assetId, versionId, cookies);
+    const uploadedParts = [];
+    const file = await (0, promises_1.open)(uploadPath, 'r');
+    try {
+        for (const [index, part] of parts.entries()) {
+            // Plage [début, fin[ comme Blob.slice côté portail.
+            const length = part.byte_range_end - part.byte_range_start;
+            const buffer = Buffer.alloc(length);
+            await file.read(buffer, 0, length, part.byte_range_start);
+            // URL signée de stockage : ni cookie ni en-têtes du portail, et pas de Content-Type
+            // (le navigateur n'en envoie pas pour une tranche de fichier).
+            const response = await fetch(part.url, { method: 'PUT', body: buffer });
+            const etag = response.headers.get('etag');
+            if (!response.ok || !etag) {
+                throw new Error(`Upload of part ${part.part_number} failed: HTTP ${response.status}${etag ? '' : ', no ETag'}`);
+            }
+            uploadedParts.push({ part_number: part.part_number, etag });
+            core.info(`Uploaded part ${index + 1}/${parts.length}`);
+        }
+    }
+    finally {
+        await file.close();
+    }
+    await completeUpload(assetId, versionId, cookies, uploadedParts);
     return versionId;
 }
 /**
@@ -296547,10 +296555,11 @@ async function deleteStaleVersions(assetId, version, cookies) {
  * @param cookies
  * @returns {Promise<void>} Resolves when the upload is complete.
  */
-async function completeUpload(assetId, versionId, cookies) {
-    await axios_1.default.post((0, utils_1.getUrl)('COMPLETE_UPLOAD', assetId, versionId), {}, {
+async function completeUpload(assetId, versionId, cookies, uploadedParts) {
+    await axios_1.default.post((0, utils_1.getUrl)('FINALIZE_UPLOAD', assetId, versionId), { uploaded_parts: uploadedParts }, {
         headers: {
             ...(0, utils_1.getBrowserHeaders)(),
+            'Content-Type': 'application/json',
             Cookie: cookies
         }
     });
@@ -296709,8 +296718,11 @@ var Urls;
     Urls["API"] = "https://portal-api.cfx.re/v1/";
     Urls["SSO"] = "auth/discourse?return=";
     Urls["REUPLOAD"] = "assets/{id}/re-upload";
-    Urls["UPLOAD_CHUNK"] = "assets/{id}/versions/{versionId}/upload-chunk";
-    Urls["COMPLETE_UPLOAD"] = "assets/{id}/versions/{versionId}/complete-upload";
+    // Envoi en parts (depuis le 01/12/2026, comme portal.cfx.re) : `upload` rend des URLs signées,
+    // chaque part y est envoyée en PUT, `upload/finalize` reçoit les ETag. Les anciennes routes
+    // upload-chunk / complete-upload répondent 404.
+    Urls["BEGIN_UPLOAD"] = "assets/{id}/versions/{versionId}/upload";
+    Urls["FINALIZE_UPLOAD"] = "assets/{id}/versions/{versionId}/upload/finalize";
     Urls["ASSET_DETAIL"] = "assets/{id}";
     Urls["DELETE_VERSION"] = "assets/{id}/versions/{versionId}";
 })(Urls || (exports.Urls = Urls = {}));
